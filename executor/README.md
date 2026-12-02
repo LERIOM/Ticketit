@@ -1,9 +1,11 @@
-# Executor — socle S1
+# Executor
 
-Python 3.11+. Seule la route `GET /v1/health` est implémentée à ce stade.
+Python 3.11+. Le démarrage standard expose `GET /v1/health`.
 Elle renvoie `{"status":"ok","version":"1.0"}` avec une clé valide, sinon `401`.
-Le [contrat partagé](../contracts/executor_v1.openapi.yaml) décrit aussi les
-routes métier à implémenter ; le service n'est pas encore prêt pour l'intégration complète.
+Les tests métier utilisent `create_app(lab_path=...)` pour activer le catalogue,
+l’exécution, les approbations, l’annulation et l’audit dans un labo SQLite.
+La validation des approbations et des annulations selon le
+[contrat partagé](../contracts/executor_v1.openapi.yaml) reste à terminer.
 
 ## Lancement local (PowerShell)
 
@@ -28,8 +30,9 @@ de routes au contrat.
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-Tests de réponse health, clés absente/vide/invalide, configuration absente/vide,
-authentification uniquement par en-tête et absence de routes supplémentaires.
+La suite couvre l’authentification, les opérations du labo et les routes métier.
+Pour `POST /v1/execute`, une seule transaction enregistre l’action, l’audit et
+la réponse renvoyée aux requêtes qui réutilisent le même `request_id`.
 
 Les questions métier restantes sont suivies dans
 [communication.md](../communication.md).
@@ -94,11 +97,9 @@ Chaque opération capture la valeur précédente et applique la nouvelle valeur
 dans la même transaction, sans commit autonome. Une cible inexistante lève
 TargetNotFound sans créer d'actif. Les identifiants sont liés comme paramètres SQL.
 
-Ces primitives ne sont pas encore les outils exposés par l'API : elles ne
-prennent aucune décision d'autorisation, ne valident pas le contrat métier,
-ne créent pas d'audit et ne fournissent pas d'undo. Le futur orchestrateur devra
-les appeler uniquement après autorisation, puis écrire l'audit et l'idempotence
-dans la même transaction. Aucun endpoint supplémentaire n'est exposé.
+La route `POST /v1/execute` appelle ces primitives après la décision
+d’autorisation. Elle enregistre l’audit et la réponse idempotente dans la
+même transaction que la modification du labo.
 
 Le [pare-feu interne](app/lab/firewall.py) stocke les échéances en UTC et prend
 une horloge explicite pour les tests. Un nouveau blocage ne raccourcit jamais

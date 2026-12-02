@@ -16,9 +16,10 @@ from pydantic import BaseModel, Field, field_validator
 from . import catalog
 from .audit import append_audit, ensure_schema, find_audit, get_stored_response, list_audit, remember_response
 from .executor_logic import run_tool_on_db, undo_tool_on_db
+from .lab.actions import TargetNotFound
 from .lab.seed import seed
 from .lab.storage import connect
-from .policy import evaluate
+from .policy import PolicyDecision, evaluate
 
 api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
@@ -117,68 +118,31 @@ def create_app(lab_path: str | None = None, *, include_business_routes: bool | N
 
     @app.post("/v1/execute", response_model=ExecuteResponse)
     def execute(request: ExecuteRequest) -> dict[str, Any]:
-        stored = get_stored_response(effective_lab_path, request.request_id)
-        if stored is not None:
-            return stored
+        with connect(effective_lab_path) as db:
+            # Reserve the write transaction before looking up the request ID.
+            db.execute("BEGIN IMMEDIATE")
+            stored = get_stored_response(db, request.request_id)
+            if stored is not None:
+                return stored
 
-        tool = catalog.get_tool(request.tool)
-        if tool is None:
-            info = append_audit(
-                effective_lab_path,
-                request_id=request.request_id,
-                ticket_id=request.ticket_id,
-                tool=request.tool,
-                params=request.params or {},
-                confidence=request.confidence,
-                justification=request.justification,
-                level=3,
-                status="refused",
-                reason=f"Unknown tool: {request.tool}",
-                result=None,
-            )
-            response = {
-                "request_id": request.request_id,
-                "status": "refused",
-                "level": 3,
-                "reason": f"Unknown tool: {request.tool}",
-                "audit_id": info["audit_id"],
-                "result": None,
-                "undo_available": False,
-            }
-            remember_response(effective_lab_path, request.request_id, response, info["audit_id"])
-            return response
+            result = None
+            tool = catalog.get_tool(request.tool)
+            if tool is None:
+                decision = PolicyDecision("refused", 3, f"Unknown tool: {request.tool}")
+            elif validation_error := catalog.validate_params(tool, request.params):
+                decision = PolicyDecision("refused", tool["level"], validation_error)
+            else:
+                decision = evaluate(request.tool, request.params, request.confidence)
+                if decision.status == "executed":
+                    try:
+                        result = run_tool_on_db(db, request.tool, request.params)
+                    except TargetNotFound as exc:
+                        decision = PolicyDecision("failed", decision.level, str(exc))
+                    else:
+                        decision = PolicyDecision("executed", decision.level, "Executed successfully")
 
-        validation_error = catalog.validate_params(tool, request.params)
-        if validation_error is not None:
             info = append_audit(
-                effective_lab_path,
-                request_id=request.request_id,
-                ticket_id=request.ticket_id,
-                tool=request.tool,
-                params=request.params,
-                confidence=request.confidence,
-                justification=request.justification,
-                level=tool["level"],
-                status="refused",
-                reason=validation_error,
-                result=None,
-            )
-            response = {
-                "request_id": request.request_id,
-                "status": "refused",
-                "level": tool["level"],
-                "reason": validation_error,
-                "audit_id": info["audit_id"],
-                "result": None,
-                "undo_available": False,
-            }
-            remember_response(effective_lab_path, request.request_id, response, info["audit_id"])
-            return response
-
-        decision = evaluate(request.tool, request.params, request.confidence)
-        if decision.status in {"pending_approval", "refused"}:
-            info = append_audit(
-                effective_lab_path,
+                db,
                 request_id=request.request_id,
                 ticket_id=request.ticket_id,
                 tool=request.tool,
@@ -188,7 +152,7 @@ def create_app(lab_path: str | None = None, *, include_business_routes: bool | N
                 level=decision.level,
                 status=decision.status,
                 reason=decision.reason,
-                result=None,
+                result=result,
             )
             response = {
                 "request_id": request.request_id,
@@ -196,65 +160,11 @@ def create_app(lab_path: str | None = None, *, include_business_routes: bool | N
                 "level": decision.level,
                 "reason": decision.reason,
                 "audit_id": info["audit_id"],
-                "result": None,
-                "undo_available": False,
+                "result": result,
+                "undo_available": decision.status == "executed" and bool(tool and tool["reversible"]),
             }
-            remember_response(effective_lab_path, request.request_id, response, info["audit_id"])
+            remember_response(db, request.request_id, response)
             return response
-
-        with connect(effective_lab_path) as db:
-            try:
-                result = run_tool_on_db(db, request.tool, request.params)
-            except Exception as exc:
-                info = append_audit(
-                    effective_lab_path,
-                    request_id=request.request_id,
-                    ticket_id=request.ticket_id,
-                    tool=request.tool,
-                    params=request.params,
-                    confidence=request.confidence,
-                    justification=request.justification,
-                    level=decision.level,
-                    status="failed",
-                    reason=str(exc),
-                    result=None,
-                )
-                response = {
-                    "request_id": request.request_id,
-                    "status": "failed",
-                    "level": decision.level,
-                    "reason": str(exc),
-                    "audit_id": info["audit_id"],
-                    "result": None,
-                    "undo_available": False,
-                }
-                remember_response(effective_lab_path, request.request_id, response, info["audit_id"])
-                return response
-
-        info = append_audit(
-            effective_lab_path,
-            request_id=request.request_id,
-            ticket_id=request.ticket_id,
-            tool=request.tool,
-            params=request.params,
-            confidence=request.confidence,
-            justification=request.justification,
-            level=decision.level,
-            status="executed",
-            reason="Executed successfully",
-            result=result,
-        )
-        response = {
-            "request_id": request.request_id,
-            "status": "executed",
-            "level": decision.level,
-            "reason": "Executed successfully",
-            "audit_id": info["audit_id"],
-            "result": result,
-            "undo_available": bool(tool.get("reversible")),
-        }
-        remember_response(effective_lab_path, request.request_id, response, info["audit_id"])
-        return response
 
     @app.post("/v1/approvals/{audit_id}")
     def approve(audit_id: str, body: ApprovalRequest) -> dict[str, Any]:
@@ -282,20 +192,21 @@ def create_app(lab_path: str | None = None, *, include_business_routes: bool | N
             }
 
         if body.decision == "reject":
-            info = append_audit(
-                effective_lab_path,
-                request_id=audit["request_id"],
-                ticket_id=audit["ticket_id"],
-                tool=audit["tool"],
-                params=audit["params"],
-                confidence=audit["confidence"],
-                justification=audit["justification"],
-                level=audit["level"],
-                status="refused",
-                reason=f"Rejected by {body.approver}",
-                approver=body.approver,
-                result=None,
-            )
+            with connect(effective_lab_path) as db:
+                info = append_audit(
+                    db,
+                    request_id=audit["request_id"],
+                    ticket_id=audit["ticket_id"],
+                    tool=audit["tool"],
+                    params=audit["params"],
+                    confidence=audit["confidence"],
+                    justification=audit["justification"],
+                    level=audit["level"],
+                    status="refused",
+                    reason=f"Rejected by {body.approver}",
+                    approver=body.approver,
+                    result=None,
+                )
             return {
                 "request_id": audit["request_id"],
                 "status": "refused",
@@ -308,20 +219,21 @@ def create_app(lab_path: str | None = None, *, include_business_routes: bool | N
 
         with connect(effective_lab_path) as db:
             result = run_tool_on_db(db, audit["tool"], audit["params"])
-        info = append_audit(
-            effective_lab_path,
-            request_id=audit["request_id"],
-            ticket_id=audit["ticket_id"],
-            tool=audit["tool"],
-            params=audit["params"],
-            confidence=audit["confidence"],
-            justification=audit["justification"],
-            level=audit["level"],
-            status="executed",
-            reason=f"Approved by {body.approver}",
-            result=result,
-            approver=body.approver,
-        )
+        with connect(effective_lab_path) as db:
+            info = append_audit(
+                db,
+                request_id=audit["request_id"],
+                ticket_id=audit["ticket_id"],
+                tool=audit["tool"],
+                params=audit["params"],
+                confidence=audit["confidence"],
+                justification=audit["justification"],
+                level=audit["level"],
+                status="executed",
+                reason=f"Approved by {body.approver}",
+                result=result,
+                approver=body.approver,
+            )
         return {
             "request_id": audit["request_id"],
             "status": "executed",
@@ -358,20 +270,21 @@ def create_app(lab_path: str | None = None, *, include_business_routes: bool | N
             }
         with connect(effective_lab_path) as db:
             undo_result = undo_tool_on_db(db, target)
-        info = append_audit(
-            effective_lab_path,
-            request_id=target["request_id"],
-            ticket_id=target["ticket_id"],
-            tool=target["tool"],
-            params=target["params"],
-            confidence=target["confidence"],
-            justification=target["justification"],
-            level=target["level"],
-            status="executed",
-            reason="Undone",
-            result=undo_result,
-            undo_of=audit_id,
-        )
+        with connect(effective_lab_path) as db:
+            info = append_audit(
+                db,
+                request_id=target["request_id"],
+                ticket_id=target["ticket_id"],
+                tool=target["tool"],
+                params=target["params"],
+                confidence=target["confidence"],
+                justification=target["justification"],
+                level=target["level"],
+                status="executed",
+                reason="Undone",
+                result=undo_result,
+                undo_of=audit_id,
+            )
         return {
             "request_id": target["request_id"],
             "status": "executed",

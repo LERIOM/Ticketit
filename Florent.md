@@ -35,9 +35,9 @@ Florent ne touche pas à : `engine/`, `ui/`, `mock_executor/`, `eval/`, `data/`.
 | --- | --- | --- |
 | S1 | Contrat v1, squelette FastAPI, `/health` | Socle health/auth réalisé, 8 tests réussis ; précisions du contrat encore ouvertes |
 | S2 | Labo simulé + `seed_lab.py` | Stockage SQLite et seed du labo réalisés ; reset global audit/idempotence reste ouvert |
-| S4 | Outils niveau 0 et 1, `/tools`, `/execute` | Non commencé |
-| S5 | Autorisation, audit, approbations, annulation | Non commencé |
-| S6 | Intégration avec Antoine | Non commencé |
+| S4 | Outils niveau 0 et 1, `/tools`, `/execute` | Routes disponibles avec une base de labo explicite. Exécution, audit et réponse idempotente partagent une transaction SQLite. |
+| S5 | Autorisation, audit, approbations, annulation | Première implémentation présente. Il reste à empêcher les décisions répétées, à restaurer l’état précédent lors d’une annulation et à valider la conformité v1. |
+| S6 | Intégration avec Antoine | Compose utilise encore le mock. La recette de bout en bout avec l’exécuteur SQLite reste à faire. |
 
 ## Réponses à Antoine
 
@@ -57,6 +57,13 @@ Réponses proposées reçues le 2026-10-20 ; questions complémentaires F-Q9 à 
 F-Q15 est clôturée : accord de principe de Florent reçu.
 
 ## Journal
+
+- **2026-12-02** — Historiques de Florent et d’Antoine réunis. Six requêtes
+  simultanées avec le même identifiant produisent une seule entrée d’audit
+  et reçoivent la même réponse. Une panne d’écriture de la réponse annule
+  l’action et l’audit dans SQLite. 52 tests executor et 71 tests du mock réussis.
+  Prochaine étape côté Florent : sécuriser les décisions et les annulations
+  avant la recette du contrat partagé et le branchement dans Compose.
 
 - **2026-10-19** — Fichier amorcé par l'agent d'Antoine. À reprendre par l'agent de Florent.
 - **2026-10-20** — Contrat documenté, validé techniquement et poussé (421323d).

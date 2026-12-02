@@ -1,11 +1,13 @@
-import json
 import os
-from pathlib import Path
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app.lab.seed import seed
+from app.lab.storage import connect
 from app.main import create_app
 
 
@@ -79,6 +81,58 @@ def test_execute_is_idempotent(client):
     first = client.post("/v1/execute", json=payload).json()
     second = client.post("/v1/execute", json=payload).json()
     assert first == second
+
+
+@pytest.fixture()
+def reset_request():
+    return {
+        "request_id": "123e4567-e89b-42d3-a456-426614174005",
+        "ticket_id": "T-128",
+        "tool": "force_password_reset",
+        "params": {"username": "j.martin"},
+        "confidence": 0.99,
+        "justification": "Require a password change",
+    }
+
+
+def test_concurrent_retries_execute_once(client, reset_request):
+    start = Barrier(6, timeout=5)
+
+    def execute():
+        start.wait()
+        response = client.post("/v1/execute", json=reset_request)
+        assert response.status_code == 200
+        return response.json()
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        responses = [pool.submit(execute) for _ in range(6)]
+        bodies = [response.result() for response in responses]
+
+    assert bodies[0]["status"] == "executed"
+    assert all(body == bodies[0] for body in bodies)
+    entries = client.get("/v1/audit", params={"ticket_id": reset_request["ticket_id"]}).json()
+    assert [entry["audit_id"] for entry in entries] == [bodies[0]["audit_id"]]
+
+
+def test_idempotence_write_failure_rolls_back_action_and_audit(client, reset_request):
+    db_path = os.environ["EXECUTOR_LAB_PATH"]
+    with connect(db_path) as db:
+        db.execute("""
+            CREATE TRIGGER reject_response BEFORE INSERT ON executor_idempotence
+            BEGIN SELECT RAISE(ABORT, 'storage failure'); END
+        """)
+
+    with pytest.raises(sqlite3.IntegrityError, match="storage failure"):
+        client.post("/v1/execute", json=reset_request)
+
+    with connect(db_path) as db:
+        row = db.execute(
+            "SELECT must_change_password FROM lab_accounts WHERE username = ?", ("j.martin",)
+        ).fetchone()
+        assert row[0] == 0
+        db.execute("DROP TRIGGER reject_response")
+    assert client.get("/v1/audit", params={"ticket_id": reset_request["ticket_id"]}).json() == []
+    assert client.post("/v1/execute", json=reset_request).json()["status"] == "executed"
 
 
 def test_approval_and_undo(client):

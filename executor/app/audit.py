@@ -43,7 +43,7 @@ def ensure_schema(path: str | Path) -> None:
 
 
 def append_audit(
-    path: str | Path,
+    db: sqlite3.Connection,
     *,
     request_id: str,
     ticket_id: str | None,
@@ -63,31 +63,30 @@ def append_audit(
 
     audit_id = f"A-{uuid.uuid4().hex[:12]}"
     timestamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    with connect(path) as db:
-        db.execute(
-            """
-            INSERT INTO executor_audit (
-                audit_id, request_id, ticket_id, tool, params_json, confidence,
-                justification, level, status, reason, approver, undo_of, created_at, result_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                audit_id,
-                request_id,
-                ticket_id,
-                tool,
-                json.dumps(params, sort_keys=True),
-                confidence,
-                justification,
-                level,
-                status,
-                reason,
-                approver,
-                undo_of,
-                timestamp,
-                json.dumps(result, sort_keys=True) if result is not None else None,
-            ),
-        )
+    db.execute(
+        """
+        INSERT INTO executor_audit (
+            audit_id, request_id, ticket_id, tool, params_json, confidence,
+            justification, level, status, reason, approver, undo_of, created_at, result_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            audit_id,
+            request_id,
+            ticket_id,
+            tool,
+            json.dumps(params, sort_keys=True),
+            confidence,
+            justification,
+            level,
+            status,
+            reason,
+            approver,
+            undo_of,
+            timestamp,
+            json.dumps(result, sort_keys=True) if result is not None else None,
+        ),
+    )
     return {
         "audit_id": audit_id,
         "request_id": request_id,
@@ -143,20 +142,18 @@ def list_audit(path: str | Path, ticket_id: str | None = None) -> list[dict]:
     return out
 
 
-def remember_response(path: str | Path, request_id: str, response: dict, audit_id: str) -> None:
-    with connect(path) as db:
-        db.execute(
-            "INSERT OR REPLACE INTO executor_idempotence (request_id, response_json, audit_id) VALUES (?, ?, ?)",
-            (request_id, json.dumps(response, sort_keys=True), audit_id),
-        )
+def remember_response(db: sqlite3.Connection, request_id: str, response: dict) -> None:
+    db.execute(
+        "INSERT INTO executor_idempotence (request_id, response_json, audit_id) VALUES (?, ?, ?)",
+        (request_id, json.dumps(response, sort_keys=True), response["audit_id"]),
+    )
 
 
-def get_stored_response(path: str | Path, request_id: str) -> dict | None:
-    with connect(path) as db:
-        row = db.execute(
-            "SELECT response_json FROM executor_idempotence WHERE request_id = ?",
-            (request_id,),
-        ).fetchone()
+def get_stored_response(db: sqlite3.Connection, request_id: str) -> dict | None:
+    row = db.execute(
+        "SELECT response_json FROM executor_idempotence WHERE request_id = ?",
+        (request_id,),
+    ).fetchone()
     if row is None:
         return None
     return json.loads(row[0])
